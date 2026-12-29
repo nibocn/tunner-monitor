@@ -1,0 +1,13 @@
+[Unit]
+Description=Monitor active SSH tunnel_client sessions by SSH key fingerprint
+After=systemd-journald.service sshd.service
+Wants=systemd-journald.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -u /usr/local/bin/tunnel-monitor.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,21 @@
+# /etc/ssh/sshd_config 相关加固与保活片段（已应用到 <server>）
+# 备份文件: /etc/ssh/sshd_config.bak.20261228
+
+Match User remote_proxy
+    AllowTcpForwarding remote
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTTY no
+    PermitTunnel no
+    ClientAliveInterval 60
+    ClientAliveCountMax 3
+
+# Hardened local-forward-only account
+Match User tunnel_client
+    AllowTcpForwarding local
+    X11Forwarding no
+    AllowAgentForwarding no
+    PermitTTY no
+    PermitTunnel no
+    ClientAliveInterval 60
+    ClientAliveCountMax 3

@@ -1,0 +1,785 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Show active SSH tunnel_client sessions and connection history."""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+
+AUTH_KEYS_PATH = "/home/tunnel_client/.ssh/authorized_keys"
+ACTIVE_PATH = "/var/lib/tunnel-monitor/active.json"
+EVENTS_PATH = "/var/lib/tunnel-monitor/events.log"
+
+KEYGEN_RE = re.compile(
+    r"^(\d+)\s+(SHA256:\S+|MD5:\S+)\s+(.*?)\s+\(([^)]+)\)$"
+)
+SS_PID_RE = re.compile(r"pid=(\d+),")
+
+EVENT_LABELS = {
+    "CONNECT": "上线",
+    "DISCONNECT": "下线",
+}
+
+
+def disp_width(text):
+    w = 0
+    for ch in text:
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def pad_right(text, width):
+    pad = max(0, width - disp_width(text))
+    return text + (" " * pad)
+
+
+def format_duration(seconds):
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    if days > 0:
+        return "{}d {}h {}m".format(days, hours, minutes)
+    if hours > 0:
+        return "{}h {}m".format(hours, minutes)
+    if minutes > 0:
+        return "{}m {}s".format(minutes, secs)
+    return "{}s".format(secs)
+
+
+def load_authorized_keys_map(path=AUTH_KEYS_PATH):
+    fp_map = {}
+    pending_comments = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = f.readlines()
+    except OSError:
+        return fp_map
+
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            pending_comments = []
+            continue
+        if line.startswith("#"):
+            text = line.lstrip("#").strip()
+            if text:
+                pending_comments.append(text)
+            continue
+        label_from_comment = " / ".join(pending_comments).strip()
+        pending_comments = []
+        try:
+            proc = subprocess.run(
+                ["ssh-keygen", "-lf", "-"],
+                input=line + "\n",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                timeout=5,
+            )
+        except Exception:
+            continue
+        if proc.returncode != 0:
+            continue
+        for out_line in proc.stdout.splitlines():
+            m = KEYGEN_RE.match(out_line.strip())
+            if not m:
+                continue
+            _bits, fp, key_comment, key_type = m.groups()
+            key_comment = key_comment.strip()
+            if key_comment == "no comment":
+                key_comment = ""
+            fp_map[fp] = {
+                "label": label_from_comment or key_comment or fp,
+                "key_comment": key_comment,
+                "key_type": key_type,
+            }
+    return fp_map
+
+
+def scan_tunnel_procs():
+    priv_pids = set()
+    children = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return priv_pids, children
+
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            with open("/proc/{}/cmdline".format(pid), "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        cmdline = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        if cmdline == "sshd: tunnel_client [priv]":
+            priv_pids.add(pid)
+        elif cmdline == "sshd: tunnel_client":
+            try:
+                with open("/proc/{}/status".format(pid), "r", encoding="utf-8", errors="replace") as sf:
+                    for line in sf:
+                        if line.startswith("PPid:"):
+                            ppid = int(line.split(":", 1)[1].strip())
+                            children[ppid] = pid
+                            break
+            except (OSError, ValueError):
+                continue
+    return priv_pids, children
+
+
+def get_forwarded_ports_by_pid():
+    ports = {}
+    try:
+        proc = subprocess.run(
+            ["ss", "-tnp"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
+            timeout=5,
+        )
+    except Exception:
+        return ports
+    if proc.returncode != 0:
+        return ports
+
+    for line in proc.stdout.splitlines():
+        if '"sshd"' not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        peer = parts[4]
+        if not (peer.startswith("127.0.0.1:") or peer.startswith("[::1]:")):
+            continue
+        port = peer.rsplit(":", 1)[-1]
+        if not port.isdigit():
+            continue
+        for m in SS_PID_RE.finditer(line):
+            pid = int(m.group(1))
+            ports.setdefault(pid, set()).add(int(port))
+    return ports
+
+
+def load_active():
+    try:
+        with open(ACTIVE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        sys.stderr.write("读取 {} 失败: {}\n".format(ACTIVE_PATH, exc))
+    return {}
+
+
+def parse_event_line(raw):
+    fields = raw.rstrip("\n").split("\t")
+    if len(fields) < 2:
+        return None
+    item = {
+        "time": fields[0],
+        "event": fields[1],
+        "pid": "",
+        "label": "",
+        "peer": "",
+        "fp": "",
+        "comment": "",
+        "duration": "",
+        "ports": "",
+        "reason": "",
+    }
+    for token in fields[2:]:
+        if "=" in token:
+            k, v = token.split("=", 1)
+            if k in item:
+                item[k] = v
+    return item
+
+
+def print_table(headers, table):
+    widths = [disp_width(h) for h in headers]
+    for row in table:
+        for i, cell in enumerate(row):
+            widths[i] = max(widths[i], disp_width(cell))
+    sep = "  "
+    print(sep.join(pad_right(h, widths[i]) for i, h in enumerate(headers)))
+    print(sep.join("-" * w for w in widths))
+    for row in table:
+        print(sep.join(pad_right(cell, widths[i]) for i, cell in enumerate(row)))
+
+
+def parse_time_bound(text, is_end=False):
+    s = text.strip().replace("T", " ").replace("/", "-")
+    today = datetime.date.today()
+    formats = [
+        ("%Y-%m-%d %H:%M:%S", None),
+        ("%Y-%m-%d %H:%M", "sec"),
+        ("%Y-%m-%d", "day"),
+        ("%H:%M:%S", "today"),
+        ("%H:%M", "today_sec"),
+    ]
+    for fmt, mode in formats:
+        try:
+            dt = datetime.datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+        if mode == "sec":
+            return dt.replace(second=59 if is_end else 0)
+        if mode == "day":
+            if is_end:
+                return dt.replace(hour=23, minute=59, second=59)
+            return dt.replace(hour=0, minute=0, second=0)
+        if mode == "today":
+            return dt.replace(year=today.year, month=today.month, day=today.day)
+        if mode == "today_sec":
+            return dt.replace(
+                year=today.year,
+                month=today.month,
+                day=today.day,
+                second=59 if is_end else 0,
+            )
+        return dt
+    raise ValueError(
+        "无法解析时间 '{}'，支持格式: 'YYYY-MM-DD HH:MM:SS'、'YYYY-MM-DD HH:MM'、'YYYY-MM-DD'、'HH:MM:SS'、'HH:MM'".format(
+            text
+        )
+    )
+
+
+def parse_event_time(text):
+    try:
+        return datetime.datetime.strptime(text.strip(), "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def show_history(count, verbose=False, as_json=False, raw_mode=False, since=None, until=None, user=None):
+    if not os.path.exists(EVENTS_PATH):
+        print("暂无历史记录 ({})".format(EVENTS_PATH))
+        return
+
+    since_dt = None
+    until_dt = None
+    try:
+        if since:
+            since_dt = parse_time_bound(since, is_end=False)
+        if until:
+            until_dt = parse_time_bound(until, is_end=True)
+    except ValueError as exc:
+        sys.stderr.write("参数错误: {}\n".format(exc))
+        sys.exit(2)
+
+    if since_dt and until_dt and since_dt > until_dt:
+        sys.stderr.write("参数错误: 开始时间不能晚于结束时间。\n")
+        sys.exit(2)
+
+    user_kw = user.strip().lower() if user else None
+
+    try:
+        with open(EVENTS_PATH, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.readlines()
+    except OSError as exc:
+        sys.stderr.write("读取 {} 失败: {}\n".format(EVENTS_PATH, exc))
+        sys.exit(1)
+
+    fp_map = load_authorized_keys_map()
+    active = load_active()
+    priv_pids, children = scan_tunnel_procs()
+    ports_by_pid = get_forwarded_ports_by_pid()
+
+    live_ports = {}
+    for pid_str, rec in active.items():
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        if pid not in priv_pids:
+            continue
+        seen = set(int(p) for p in rec.get("seen_ports", []) if str(p).isdigit())
+        child_pid = children.get(pid) or rec.get("child_pid")
+        if child_pid:
+            seen.update(ports_by_pid.get(child_pid, set()))
+        live_ports[pid_str] = sorted(seen)
+
+    matched_raw = []
+    matched_items = []
+    for raw in raw_lines:
+        item = parse_event_line(raw)
+        if not item:
+            continue
+        fp = item["fp"]
+        if fp in fp_map:
+            item["label"] = fp_map[fp]["label"]
+
+        if since_dt or until_dt:
+            ev_dt = parse_event_time(item["time"])
+            if ev_dt is None:
+                continue
+            if since_dt and ev_dt < since_dt:
+                continue
+            if until_dt and ev_dt > until_dt:
+                continue
+
+        if user_kw:
+            haystack = " ".join([item["label"], item["comment"]]).lower()
+            if user_kw not in haystack:
+                continue
+
+        if item["event"] == "CONNECT" and item["pid"] in live_ports:
+            item["live"] = True
+            item["duration"] = "在线中"
+            if live_ports[item["pid"]]:
+                item["ports"] = ",".join(str(p) for p in live_ports[item["pid"]])
+        else:
+            item["live"] = False
+
+        matched_raw.append(raw)
+        matched_items.append(item)
+
+    if count is not None:
+        matched_raw = matched_raw[-count:]
+        matched_items = matched_items[-count:]
+
+    matched_raw.reverse()
+    matched_items.reverse()
+
+    if raw_mode:
+        for line in matched_raw:
+            sys.stdout.write(line)
+        return
+
+    if as_json:
+        print(json.dumps(matched_items, ensure_ascii=False, indent=2))
+        return
+
+    filters = []
+    if since_dt:
+        filters.append("开始>={}".format(since_dt.strftime("%Y-%m-%d %H:%M:%S")))
+    if until_dt:
+        filters.append("结束<={}".format(until_dt.strftime("%Y-%m-%d %H:%M:%S")))
+    if user:
+        filters.append("身份含'{}'".format(user.strip()))
+    filter_desc = "，筛选: {}".format(", ".join(filters)) if filters else ""
+
+    if not matched_items:
+        print("暂无匹配的历史记录（累计共 {} 条{}）。".format(len(raw_lines), filter_desc))
+        return
+
+    headers = ["时间", "事件", "PID", "身份/备注", "来源 IP:端口", "时长", "使用过的端口"]
+    if verbose:
+        headers.extend(["指纹", "备注/原因"])
+
+    table = []
+    for it in matched_items:
+        ev = EVENT_LABELS.get(it["event"], it["event"])
+        dur = it["duration"] if it["duration"] else "-"
+        ports = it["ports"] if it["ports"] else "-"
+        row = [
+            it["time"],
+            ev,
+            it["pid"] or "-",
+            it["label"] or "-",
+            it["peer"] or "-",
+            dur,
+            ports,
+        ]
+        if verbose:
+            extra = []
+            if it["comment"]:
+                extra.append(it["comment"])
+            if it["reason"]:
+                extra.append(it["reason"])
+            row.extend([it["fp"] or "-", " | ".join(extra) if extra else "-"])
+        table.append(row)
+
+    print_table(headers, table)
+    print("\n显示 {} 条记录（累计共 {} 条{}）。".format(len(matched_items), len(raw_lines), filter_desc))
+
+
+def show_sessions(count, verbose=False, as_json=False, since=None, until=None, user=None):
+    if not os.path.exists(EVENTS_PATH):
+        print("暂无历史记录 ({})".format(EVENTS_PATH))
+        return
+
+    since_dt = None
+    until_dt = None
+    try:
+        if since:
+            since_dt = parse_time_bound(since, is_end=False)
+        if until:
+            until_dt = parse_time_bound(until, is_end=True)
+    except ValueError as exc:
+        sys.stderr.write("参数错误: {}\n".format(exc))
+        sys.exit(2)
+
+    if since_dt and until_dt and since_dt > until_dt:
+        sys.stderr.write("参数错误: 开始时间不能晚于结束时间。\n")
+        sys.exit(2)
+
+    user_kw = user.strip().lower() if user else None
+
+    try:
+        with open(EVENTS_PATH, "r", encoding="utf-8", errors="replace") as f:
+            raw_lines = f.readlines()
+    except OSError as exc:
+        sys.stderr.write("读取 {} 失败: {}\n".format(EVENTS_PATH, exc))
+        sys.exit(1)
+
+    fp_map = load_authorized_keys_map()
+    active = load_active()
+    priv_pids, children = scan_tunnel_procs()
+    ports_by_pid = get_forwarded_ports_by_pid()
+    now = time.time()
+
+    live_info = {}
+    for pid_str, rec in active.items():
+        if not pid_str.isdigit():
+            continue
+        pid = int(pid_str)
+        if pid not in priv_pids:
+            continue
+        seen = set(int(p) for p in rec.get("seen_ports", []) if str(p).isdigit())
+        child_pid = children.get(pid) or rec.get("child_pid")
+        if child_pid:
+            seen.update(ports_by_pid.get(child_pid, set()))
+        live_info[pid_str] = {
+            "connected_ts": float(rec.get("connected_ts", now)),
+            "ports": sorted(seen),
+        }
+
+    sessions = []
+    open_by_pid = {}
+    for raw in raw_lines:
+        item = parse_event_line(raw)
+        if not item:
+            continue
+        fp = item["fp"]
+        if fp in fp_map:
+            item["label"] = fp_map[fp]["label"]
+        pid = item["pid"]
+
+        if item["event"] == "CONNECT":
+            if pid in open_by_pid:
+                sessions.append(open_by_pid.pop(pid))
+            sess = {
+                "pid": pid,
+                "label": item["label"],
+                "comment": item["comment"],
+                "peer": item["peer"],
+                "fp": fp,
+                "start_time": item["time"],
+                "end_time": "",
+                "duration": "",
+                "ports": "",
+                "reason": item["reason"],
+                "live": False,
+            }
+            open_by_pid[pid] = sess
+        elif item["event"] == "DISCONNECT":
+            sess = open_by_pid.pop(pid, None)
+            if sess is None:
+                sess = {
+                    "pid": pid,
+                    "label": item["label"],
+                    "comment": item["comment"],
+                    "peer": item["peer"],
+                    "fp": fp,
+                    "start_time": "",
+                    "end_time": item["time"],
+                    "duration": item["duration"],
+                    "ports": item["ports"],
+                    "reason": item["reason"],
+                    "live": False,
+                }
+            else:
+                sess["end_time"] = item["time"]
+                sess["duration"] = item["duration"]
+                sess["ports"] = item["ports"]
+                sess["reason"] = item["reason"]
+                if not sess["comment"] and item["comment"]:
+                    sess["comment"] = item["comment"]
+            sessions.append(sess)
+
+    for pid, sess in open_by_pid.items():
+        if pid in live_info:
+            sess["live"] = True
+            sess["end_time"] = "在线中"
+            sess["duration"] = format_duration(now - live_info[pid]["connected_ts"])
+            if live_info[pid]["ports"]:
+                sess["ports"] = ",".join(str(p) for p in live_info[pid]["ports"])
+        else:
+            sess["end_time"] = "已断开(无日志)"
+        sessions.append(sess)
+
+    # Sort chronologically by start_time (fallback to end_time)
+    sessions.sort(key=lambda s: s["start_time"] or s["end_time"])
+    total_sessions = len(sessions)
+
+    matched = []
+    for s in sessions:
+        if since_dt or until_dt:
+            s_dt = parse_event_time(s["start_time"]) if s["start_time"] else None
+            e_dt = parse_event_time(s["end_time"]) if s["end_time"] and not s["live"] and s["end_time"] != "已断开(无日志)" else None
+            if s["live"]:
+                # Live session overlaps if it started <= until_dt (always >= since_dt since still live)
+                if until_dt and s_dt and s_dt > until_dt:
+                    continue
+            elif s_dt and e_dt:
+                if since_dt and e_dt < since_dt:
+                    continue
+                if until_dt and s_dt > until_dt:
+                    continue
+            elif s_dt:
+                if since_dt and s_dt < since_dt:
+                    continue
+                if until_dt and s_dt > until_dt:
+                    continue
+            elif e_dt:
+                if since_dt and e_dt < since_dt:
+                    continue
+                if until_dt and e_dt > until_dt:
+                    continue
+            else:
+                continue
+
+        if user_kw:
+            haystack = " ".join([s["label"], s["comment"]]).lower()
+            if user_kw not in haystack:
+                continue
+
+        matched.append(s)
+
+    if count is not None:
+        matched = matched[-count:]
+
+    matched.reverse()
+
+    if as_json:
+        print(json.dumps(matched, ensure_ascii=False, indent=2))
+        return
+
+    filters = []
+    if since_dt:
+        filters.append("开始>={}".format(since_dt.strftime("%Y-%m-%d %H:%M:%S")))
+    if until_dt:
+        filters.append("结束<={}".format(until_dt.strftime("%Y-%m-%d %H:%M:%S")))
+    if user:
+        filters.append("身份含'{}'".format(user.strip()))
+    filter_desc = "，筛选: {}".format(", ".join(filters)) if filters else ""
+
+    if not matched:
+        print("暂无匹配的会话记录（累计共 {} 个会话{}）。".format(total_sessions, filter_desc))
+        return
+
+    headers = ["PID", "身份/备注", "来源 IP:端口", "上线时间", "下线时间", "时长", "使用过的端口"]
+    if verbose:
+        headers.extend(["指纹", "备注/原因"])
+
+    table = []
+    for s in matched:
+        row = [
+            s["pid"] or "-",
+            s["label"] or "-",
+            s["peer"] or "-",
+            s["start_time"] or "-",
+            s["end_time"] or "-",
+            s["duration"] or "-",
+            s["ports"] or "-",
+        ]
+        if verbose:
+            extra = []
+            if s["comment"]:
+                extra.append(s["comment"])
+            if s["reason"]:
+                extra.append(s["reason"])
+            row.extend([s["fp"] or "-", " | ".join(extra) if extra else "-"])
+        table.append(row)
+
+    print_table(headers, table)
+    print("\n显示 {} 个会话（累计共 {} 个会话{}）。".format(len(matched), total_sessions, filter_desc))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="查看当前通过 SSH tunnel_client 连接的用户、公钥指纹与转发端口"
+    )
+    parser.add_argument("--json", action="store_true", help="输出 JSON 格式")
+    parser.add_argument("-v", "--verbose", action="store_true", help="显示完整指纹与原始公钥注释/原因")
+    parser.add_argument("--raw", action="store_true", help="搭配 --history 使用，输出原始 TSV 日志")
+    parser.add_argument(
+        "--sessions",
+        action="store_true",
+        help="按会话合并显示（一行一个会话：上线时间 -> 下线时间）",
+    )
+    parser.add_argument(
+        "--history",
+        nargs="?",
+        const=-1,
+        type=int,
+        metavar="N",
+        help="查看上线/下线历史（无筛选时默认最近 20 条，有筛选时默认全部匹配）",
+    )
+    parser.add_argument(
+        "--since",
+        metavar="TIME",
+        help="历史查询开始时间（含），如 '2026-12-28 09:00'、'2026-12-28' 或 '17:00'",
+    )
+    parser.add_argument(
+        "--until",
+        metavar="TIME",
+        help="历史查询结束时间（含），如 '2026-12-28 21:00'、'2026-12-28' 或 '20:30'",
+    )
+    parser.add_argument(
+        "--user",
+        metavar="NAME",
+        help="按身份/备注模糊筛选（忽略大小写，同时匹配 # 备注和公钥注释）",
+    )
+    args = parser.parse_args()
+
+    has_filter = bool(args.since or args.until or args.user)
+    if args.sessions:
+        if args.history is None or args.history == -1:
+            limit = None if has_filter else 20
+        else:
+            limit = max(1, args.history)
+        show_sessions(
+            limit,
+            verbose=args.verbose,
+            as_json=args.json,
+            since=args.since,
+            until=args.until,
+            user=args.user,
+        )
+        return
+
+    if args.history is not None or has_filter:
+        if args.history is None or args.history == -1:
+            limit = None if has_filter else 20
+        else:
+            limit = max(1, args.history)
+        show_history(
+            limit,
+            verbose=args.verbose,
+            as_json=args.json,
+            raw_mode=args.raw,
+            since=args.since,
+            until=args.until,
+            user=args.user,
+        )
+        return
+
+    active = load_active()
+    fp_map = load_authorized_keys_map()
+    priv_pids, children = scan_tunnel_procs()
+    ports_by_pid = get_forwarded_ports_by_pid()
+    now = time.time()
+
+    rows = []
+    tracked_priv = set()
+    for pid_str, rec in sorted(
+        active.items(),
+        key=lambda kv: float(kv[1].get("connected_ts", 0)),
+        reverse=True,
+    ):
+        try:
+            pid = int(pid_str)
+        except ValueError:
+            continue
+        if pid not in priv_pids:
+            continue
+        tracked_priv.add(pid)
+        child_pid = children.get(pid) or rec.get("child_pid")
+        fp = rec.get("fingerprint", "unknown")
+        info = fp_map.get(fp)
+        label = info["label"] if info else rec.get("label", fp)
+        key_comment = info["key_comment"] if info else rec.get("key_comment", "")
+        key_type = (info["key_type"] if info else rec.get("key_type", "")) or ""
+        connected_ts = float(rec.get("connected_ts", now))
+        fwd_ports = sorted(ports_by_pid.get(child_pid, set())) if child_pid else []
+        seen_set = set(int(p) for p in rec.get("seen_ports", []) if str(p).isdigit())
+        seen_set.update(fwd_ports)
+        seen_ports = sorted(seen_set)
+
+        rows.append({
+            "pid": pid,
+            "child_pid": child_pid,
+            "label": label,
+            "key_comment": key_comment,
+            "key_type": key_type,
+            "fingerprint": fp,
+            "source_ip": rec.get("source_ip", "unknown"),
+            "source_port": rec.get("source_port", 0),
+            "connected_at": rec.get("connected_at", ""),
+            "duration_sec": max(0, int(now - connected_ts)),
+            "duration": format_duration(now - connected_ts),
+            "forwarded_ports": fwd_ports,
+            "seen_ports": seen_ports,
+            "source": rec.get("source", ""),
+        })
+
+    for pid in sorted(priv_pids - tracked_priv):
+        child_pid = children.get(pid)
+        fwd_ports = sorted(ports_by_pid.get(child_pid, set())) if child_pid else []
+        rows.append({
+            "pid": pid,
+            "child_pid": child_pid,
+            "label": "pending(未同步)",
+            "key_comment": "",
+            "key_type": "",
+            "fingerprint": "unknown",
+            "source_ip": "unknown",
+            "source_port": 0,
+            "connected_at": "",
+            "duration_sec": 0,
+            "duration": "-",
+            "forwarded_ports": fwd_ports,
+            "seen_ports": fwd_ports,
+            "source": "untracked",
+        })
+
+    if args.json:
+        print(json.dumps(rows, ensure_ascii=False, indent=2))
+        return
+
+    if not rows:
+        print("当前没有在线的 tunnel_client 连接。")
+        return
+
+    headers = ["PID(priv/child)", "身份/备注", "来源 IP:端口", "连接时间", "在线时长", "当前端口", "累计用过端口"]
+    if args.verbose:
+        headers.extend(["类型", "指纹", "公钥注释"])
+
+    table = []
+    for r in rows:
+        pid_col = "{}/{}".format(r["pid"], r["child_pid"] if r["child_pid"] else "-")
+        peer_col = "{}:{}".format(r["source_ip"], r["source_port"]) if r["source_port"] else r["source_ip"]
+        cur_col = ",".join(str(p) for p in r["forwarded_ports"]) if r["forwarded_ports"] else "-"
+        seen_col = ",".join(str(p) for p in r["seen_ports"]) if r["seen_ports"] else "-"
+        line = [
+            pid_col,
+            r["label"],
+            peer_col,
+            r["connected_at"] or "-",
+            r["duration"],
+            cur_col,
+            seen_col,
+        ]
+        if args.verbose:
+            line.extend([r["key_type"] or "-", r["fingerprint"], r["key_comment"] or "-"])
+        table.append(line)
+
+    print_table(headers, table)
+    print("\n共 {} 个活跃 tunnel_client 连接。".format(len(rows)))
+
+
+if __name__ == "__main__":
+    main()

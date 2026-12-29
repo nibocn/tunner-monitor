@@ -1,0 +1,10 @@
+/var/lib/tunnel-monitor/events.log {
+    monthly
+    rotate 12
+    size 20M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+}
